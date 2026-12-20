@@ -14,6 +14,7 @@
 # Binaries
 cmd/gophermart/main
 cmd/gophermart/gophermart
+cmd/gophermart/agent
 
 # Dependency directories (remove the comment below to include it)
 vendor/
