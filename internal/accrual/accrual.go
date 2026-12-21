@@ -24,6 +24,8 @@ const (
 	batchSize = 50
 	// пауза при ответе 429 без корректного Retry-After
 	defaultRetryAfter = 60 * time.Second
+	// сколько ждём обработку заказа при остановке, чтобы он был записан в БД
+	defaultShutdownTimeout = 5 * time.Second
 )
 
 // ответ системы расчёта на GET /api/orders/{number}
@@ -35,17 +37,23 @@ type orderResponse struct {
 
 // Poller опрашивает систему расчёта начислений
 type Poller struct {
-	baseURL string
-	client  *http.Client
-	storage repository.Storage
+	baseURL         string
+	client          *http.Client
+	storage         repository.Storage
+	shutdownTimeout time.Duration
 }
 
 func NewPoller(baseURL string, stg repository.Storage) *Poller {
 	return &Poller{
-		baseURL: baseURL,
-		client:  &http.Client{Timeout: 5 * time.Second},
-		storage: stg,
+		baseURL:         baseURL,
+		client:          &http.Client{Timeout: 5 * time.Second},
+		storage:         stg,
+		shutdownTimeout: defaultShutdownTimeout,
 	}
+}
+
+func (p *Poller) setShutdownTimeout(d time.Duration) {
+	p.shutdownTimeout = d
 }
 
 // опрос системы расчёта раз в секунду до отмены ctx
@@ -70,8 +78,14 @@ func (p *Poller) processPending(ctx context.Context) {
 		return
 	}
 	for _, number := range numbers {
+		if ctx.Err() != nil {
+			// доработка заказа при остановке сервера
+			p.finishPending(number)
+			return
+		}
+
 		wait, err := p.processOrder(ctx, number)
-		if err != nil {
+		if err != nil && ctx.Err() == nil {
 			logger.Log.Warn("accrual request failed", zap.String("order", number), zap.Error(err))
 		}
 		if wait > 0 { // 429: ждём и прекращаем текущий проход
@@ -81,9 +95,21 @@ func (p *Poller) processPending(ctx context.Context) {
 			}
 			return
 		}
-		if ctx.Err() != nil {
-			return
-		}
+	}
+}
+
+func (p *Poller) finishPending(number string) {
+	ctx, cancel := context.WithTimeout(context.Background(), p.shutdownTimeout)
+	defer cancel()
+
+	logger.Log.Info("finishing pending order before shutdown", zap.String("order", number))
+	wait, err := p.processOrder(ctx, number)
+	if err != nil {
+		logger.Log.Warn("finish pending order failed", zap.String("order", number), zap.Error(err))
+	}
+	if wait > 0 {
+		logger.Log.Warn("accrual system asked to retry, order stays pending",
+			zap.String("order", number), zap.Duration("retry_after", wait))
 	}
 }
 

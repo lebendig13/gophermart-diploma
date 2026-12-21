@@ -36,13 +36,17 @@ func run(configP config.ServerConfig) error {
 	if err != nil {
 		return fmt.Errorf("cannot initialize storage: %w", err)
 	}
-	defer func() {
+	closeStorage := func() {
 		if err := storage.Close(context.Background()); err != nil {
 			logger.Log.Error("Failed to close storage", zap.Error(err))
 		} else {
 			logger.Log.Info("Storage closed successfully")
 		}
-	}()
+	}
+
+	// poller использует свой контекст, чтобы обработать текущий заказ при остановке сервера
+	pollerCtx, stopPoller := context.WithCancel(context.Background())
+	defer stopPoller()
 
 	var wg sync.WaitGroup
 	if configP.AccrualSystemAddress != "" {
@@ -50,7 +54,7 @@ func run(configP config.ServerConfig) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			poller.Run(ctx)
+			poller.Run(pollerCtx)
 		}()
 	} else {
 		logger.Log.Warn("ACCRUAL_SYSTEM_ADDRESS is empty: orders will not be processed")
@@ -63,6 +67,7 @@ func run(configP config.ServerConfig) error {
 		<-ctx.Done()
 		shCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
+		logger.Log.Info("Shutting down HTTP server")
 		if err := srv.Shutdown(shCtx); err != nil {
 			logger.Log.Error("HTTP server shutdown failed", zap.Error(err))
 		}
@@ -74,8 +79,12 @@ func run(configP config.ServerConfig) error {
 		serveErr = nil
 	}
 
-	stop() // останавливаем Poller, если сервер упал сам
+	// Порядок остановки: server -> poller -> storage.
+	// stopPoller даёт поллеру завершить текущий заказ и выйти из Run,
+	// wg.Wait дожидается его возврата, и только потом закрываем БД.
+	stopPoller()
 	wg.Wait()
+	closeStorage()
 	logger.Log.Info("Server stopped")
 	return serveErr
 }

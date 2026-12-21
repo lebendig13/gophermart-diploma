@@ -178,6 +178,54 @@ func TestProcessPendingStorageError(t *testing.T) {
 	assert.Zero(t, calls.Load())
 }
 
+type gatingStorage struct {
+	mockStorage
+	entered chan struct{}
+	unblock chan struct{}
+}
+
+func (g *gatingStorage) GetPendingOrders(ctx context.Context, _ int) ([]string, error) {
+	close(g.entered)
+	<-g.unblock
+	return g.pending, nil
+}
+
+func TestFinishPendingAfterCancel(t *testing.T) {
+	var calls atomic.Int32
+	srv := newAccrualServer(t, &calls)
+	stg := &gatingStorage{
+		mockStorage: mockStorage{pending: []string{"1", "2"}},
+		entered:     make(chan struct{}),
+		unblock:     make(chan struct{}),
+	}
+	p := NewPoller(srv.URL, stg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.processPending(ctx)
+	}()
+
+	// ждём, пока poller входит в проход, затем отменяем контекст
+	<-stg.entered
+	cancel()
+	close(stg.unblock)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("processPending did not finish")
+	}
+
+	// «1» обработан finishPending (контекст уже отменён), «2» пропущен
+	updates := stg.getUpdates()
+	require.Len(t, updates, 1)
+	assert.Equal(t, "1", updates[0].number)
+	assert.Equal(t, model.StatusProcessed, updates[0].status)
+	assert.Equal(t, int32(1), calls.Load(), "после отмены второй заказ запрашиваться не должен")
+}
+
 func TestRun(t *testing.T) {
 	srv := newAccrualServer(t, nil)
 	stg := &mockStorage{pending: []string{"1"}}
