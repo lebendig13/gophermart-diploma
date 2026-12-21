@@ -7,7 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const testSecretKey = "gophermart-default-secret"
+const testSecretKey = "gophermart-test-secret"
 
 func TestParseDefaults(t *testing.T) {
 	t.Setenv("RUN_ADDRESS", "")
@@ -15,8 +15,12 @@ func TestParseDefaults(t *testing.T) {
 	t.Setenv("ACCRUAL_SYSTEM_ADDRESS", "")
 	t.Setenv("SECRET_KEY", "")
 
-	_, err := Parse(nil)
-	require.EqualError(t, err, "secret key is required")
+	cfg, err := Parse(nil)
+	require.NoError(t, err)
+	assert.Equal(t, "localhost:8080", cfg.RunAddress)
+	assert.Empty(t, cfg.DatabaseURI)
+	assert.Empty(t, cfg.AccrualSystemAddress)
+	assert.Equal(t, DefaultSecretKey, cfg.SecretKey)
 }
 
 func TestParseDefaultsWithSecretKey(t *testing.T) {

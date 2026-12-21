@@ -1,7 +1,6 @@
 package config
 
 import (
-	"errors"
 	"flag"
 	"log"
 	"os"
@@ -9,6 +8,8 @@ import (
 
 	"github.com/caarlos0/env/v11"
 )
+
+const DefaultSecretKey = "gophermart-default-secret"
 
 type ServerConfig struct {
 	RunAddress           string `env:"RUN_ADDRESS"`
@@ -41,7 +42,7 @@ func Parse(args []string) (ServerConfig, error) {
 	}
 
 	if cfg.SecretKey == "" {
-		return ServerConfig{}, errors.New("secret key is required")
+		cfg.SecretKey = DefaultSecretKey
 	}
 
 	cfg.AccrualSystemAddress = NormalizeURL(cfg.AccrualSystemAddress)
