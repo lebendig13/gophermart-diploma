@@ -72,27 +72,39 @@ func (p *Poller) Run(ctx context.Context) {
 
 // обработка очередной порции заказов в статусах NEW и PROCESSING
 func (p *Poller) processPending(ctx context.Context) {
-	numbers, err := p.storage.GetPendingOrders(ctx, batchSize)
-	if err != nil {
-		logger.Log.Error("get pending orders", zap.Error(err))
-		return
-	}
-	for _, number := range numbers {
-		if ctx.Err() != nil {
-			// доработка заказа при остановке сервера
-			p.finishPending(number)
+	var afterID int64
+	for {
+		orders, err := p.storage.GetPendingOrders(ctx, afterID, batchSize)
+		if err != nil {
+			logger.Log.Error("get pending orders", zap.Error(err))
+			return
+		}
+		if len(orders) == 0 {
 			return
 		}
 
-		wait, err := p.processOrder(ctx, number)
-		if err != nil && ctx.Err() == nil {
-			logger.Log.Warn("accrual request failed", zap.String("order", number), zap.Error(err))
-		}
-		if wait > 0 { // 429: ждём и прекращаем текущий проход
-			select {
-			case <-ctx.Done():
-			case <-time.After(wait):
+		for _, order := range orders {
+			if ctx.Err() != nil {
+				// доработка заказа при остановке сервера
+				p.finishPending(order.Number)
+				return
 			}
+
+			wait, err := p.processOrder(ctx, order.Number)
+			if err != nil && ctx.Err() == nil {
+				logger.Log.Warn("accrual request failed", zap.String("order", order.Number), zap.Error(err))
+			}
+			if wait > 0 { // 429: ждём и прекращаем текущий проход
+				select {
+				case <-ctx.Done():
+				case <-time.After(wait):
+				}
+				return
+			}
+		}
+
+		afterID = orders[len(orders)-1].ID
+		if len(orders) < batchSize {
 			return
 		}
 	}

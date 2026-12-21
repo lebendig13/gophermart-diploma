@@ -192,26 +192,26 @@ func (dbs *DBStorage) GetWithdrawals(ctx context.Context, userID int64) ([]model
 	return list, rows.Err()
 }
 
-func (dbs *DBStorage) GetPendingOrders(ctx context.Context, limit int) ([]string, error) {
+func (dbs *DBStorage) GetPendingOrders(ctx context.Context, afterID int64, limit int) ([]PendingOrder, error) {
 	rows, err := dbs.sqldb.QueryContext(ctx,
-		`SELECT order_number FROM orders
-		 WHERE status IN ('NEW', 'PROCESSING')
-		 ORDER BY upload_time LIMIT $1`, limit,
+		`SELECT id, order_number FROM orders
+		 WHERE status IN ('NEW', 'PROCESSING') AND id > $1
+		 ORDER BY id LIMIT $2`, afterID, limit,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var numbers []string
+	var orders []PendingOrder
 	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err != nil {
+		var o PendingOrder
+		if err := rows.Scan(&o.ID, &o.Number); err != nil {
 			return nil, err
 		}
-		numbers = append(numbers, n)
+		orders = append(orders, o)
 	}
-	return numbers, rows.Err()
+	return orders, rows.Err()
 }
 
 func (dbs *DBStorage) UpdateOrderAccrual(ctx context.Context, number string, status model.OrderStatus, accrual *float64) error {

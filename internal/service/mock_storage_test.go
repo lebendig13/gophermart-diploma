@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/lebendig13/gophermart-diploma/internal/model"
+	"github.com/lebendig13/gophermart-diploma/internal/repository"
 )
 
 // Ручной мок repository.Storage. Незаданные функции возвращают нулевые значения.
@@ -66,7 +67,9 @@ func (m *mockStorage) GetWithdrawals(ctx context.Context, userID int64) ([]model
 	return m.getWithdrawalsFn(ctx, userID)
 }
 
-func (m *mockStorage) GetPendingOrders(context.Context, int) ([]string, error) { return nil, nil }
+func (m *mockStorage) GetPendingOrders(context.Context, int64, int) ([]repository.PendingOrder, error) {
+	return nil, nil
+}
 
 func (m *mockStorage) UpdateOrderAccrual(context.Context, string, model.OrderStatus, *float64) error {
 	return nil

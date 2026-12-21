@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lebendig13/gophermart-diploma/internal/model"
+	"github.com/lebendig13/gophermart-diploma/internal/repository"
 )
 
 type update struct {
@@ -26,7 +27,7 @@ type update struct {
 // используются только GetPendingOrders и UpdateOrderAccrual
 type mockStorage struct {
 	mu         sync.Mutex
-	pending    []string
+	pending    []repository.PendingOrder
 	pendingErr error
 	updates    []update
 }
@@ -49,8 +50,21 @@ func (m *mockStorage) GetWithdrawals(context.Context, int64) ([]model.Withdrawal
 func (m *mockStorage) Close(context.Context) error { return nil }
 func (m *mockStorage) CheckDBConnection() error    { return nil }
 
-func (m *mockStorage) GetPendingOrders(context.Context, int) ([]string, error) {
-	return m.pending, m.pendingErr
+func (m *mockStorage) GetPendingOrders(_ context.Context, afterID int64, limit int) ([]repository.PendingOrder, error) {
+	if m.pendingErr != nil {
+		return nil, m.pendingErr
+	}
+	var out []repository.PendingOrder
+	for _, o := range m.pending { // pending отсортирован по id
+		if o.ID <= afterID {
+			continue
+		}
+		out = append(out, o)
+		if len(out) == limit {
+			break
+		}
+	}
+	return out, nil
 }
 
 func (m *mockStorage) UpdateOrderAccrual(_ context.Context, number string, status model.OrderStatus, accrual *float64) error {
@@ -156,7 +170,11 @@ func TestProcessOrderConnectionError(t *testing.T) {
 func TestProcessPendingStopsOn429(t *testing.T) {
 	var calls atomic.Int32
 	srv := newAccrualServer(t, &calls)
-	stg := &mockStorage{pending: []string{"1", "6", "2"}}
+	stg := &mockStorage{pending: []repository.PendingOrder{
+		{ID: 1, Number: "1"},
+		{ID: 2, Number: "6"},
+		{ID: 3, Number: "2"},
+	}}
 	p := NewPoller(srv.URL, stg)
 
 	// Контекст отменяется сразу после ответа 429, чтобы не ждать Retry-After
@@ -168,6 +186,44 @@ func TestProcessPendingStopsOn429(t *testing.T) {
 	updates := stg.getUpdates()
 	require.Len(t, updates, 1)
 	assert.Equal(t, "1", updates[0].number)
+}
+
+func TestProcessPendingNoStarvation(t *testing.T) {
+	var calls atomic.Int32
+	srv := newAccrualServer(t, &calls)
+
+	// batchSize (50) "старых" заказов и 1 новый заказ, который должен быть обработан
+	oldNumbers := make([]repository.PendingOrder, 0, batchSize)
+	for i := 0; i < batchSize; i++ {
+		oldNumbers = append(oldNumbers, repository.PendingOrder{ID: int64(i + 1), Number: "5"})
+	}
+	stg := &mockStorage{pending: append(oldNumbers, repository.PendingOrder{ID: batchSize + 1, Number: "1"})}
+	p := NewPoller(srv.URL, stg)
+
+	p.processPending(context.Background())
+
+	updates := stg.getUpdates()
+	require.Len(t, updates, 1)
+	assert.Equal(t, "1", updates[0].number)
+	assert.Equal(t, model.StatusProcessed, updates[0].status)
+	assert.Equal(t, int32(batchSize+1), calls.Load(), "новый заказ должен быть опрошен")
+}
+
+func TestProcessPendingBatching(t *testing.T) {
+	var calls atomic.Int32
+	srv := newAccrualServer(t, &calls)
+
+	orders := make([]repository.PendingOrder, 0, batchSize+3)
+	for i := 0; i < batchSize+3; i++ {
+		orders = append(orders, repository.PendingOrder{ID: int64(i + 1), Number: "2"})
+	}
+	stg := &mockStorage{pending: orders}
+	p := NewPoller(srv.URL, stg)
+
+	p.processPending(context.Background())
+
+	assert.Equal(t, int32(batchSize+3), calls.Load(), "должны быть опрошены все заказы очереди")
+	assert.Len(t, stg.getUpdates(), batchSize+3)
 }
 
 func TestProcessPendingStorageError(t *testing.T) {
@@ -184,19 +240,22 @@ type gatingStorage struct {
 	unblock chan struct{}
 }
 
-func (g *gatingStorage) GetPendingOrders(ctx context.Context, _ int) ([]string, error) {
+func (g *gatingStorage) GetPendingOrders(ctx context.Context, afterID int64, limit int) ([]repository.PendingOrder, error) {
 	close(g.entered)
 	<-g.unblock
-	return g.pending, nil
+	return g.mockStorage.GetPendingOrders(ctx, afterID, limit)
 }
 
 func TestFinishPendingAfterCancel(t *testing.T) {
 	var calls atomic.Int32
 	srv := newAccrualServer(t, &calls)
 	stg := &gatingStorage{
-		mockStorage: mockStorage{pending: []string{"1", "2"}},
-		entered:     make(chan struct{}),
-		unblock:     make(chan struct{}),
+		mockStorage: mockStorage{pending: []repository.PendingOrder{
+			{ID: 1, Number: "1"},
+			{ID: 2, Number: "2"},
+		}},
+		entered: make(chan struct{}),
+		unblock: make(chan struct{}),
 	}
 	p := NewPoller(srv.URL, stg)
 
@@ -228,7 +287,7 @@ func TestFinishPendingAfterCancel(t *testing.T) {
 
 func TestRun(t *testing.T) {
 	srv := newAccrualServer(t, nil)
-	stg := &mockStorage{pending: []string{"1"}}
+	stg := &mockStorage{pending: []repository.PendingOrder{{ID: 1, Number: "1"}}}
 	p := NewPoller(srv.URL, stg)
 
 	ctx, cancel := context.WithCancel(context.Background())
