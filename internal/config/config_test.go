@@ -7,26 +7,44 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const testSecretKey = "gophermart-default-secret"
+
 func TestParseDefaults(t *testing.T) {
 	t.Setenv("RUN_ADDRESS", "")
 	t.Setenv("DATABASE_URI", "")
 	t.Setenv("ACCRUAL_SYSTEM_ADDRESS", "")
 	t.Setenv("SECRET_KEY", "")
 
+	_, err := Parse(nil)
+	require.EqualError(t, err, "secret key is required")
+}
+
+func TestParseDefaultsWithSecretKey(t *testing.T) {
+	t.Setenv("RUN_ADDRESS", "")
+	t.Setenv("DATABASE_URI", "")
+	t.Setenv("ACCRUAL_SYSTEM_ADDRESS", "")
+	t.Setenv("SECRET_KEY", testSecretKey)
+
 	cfg, err := Parse(nil)
 	require.NoError(t, err)
 	assert.Equal(t, "localhost:8080", cfg.RunAddress)
 	assert.Empty(t, cfg.DatabaseURI)
 	assert.Empty(t, cfg.AccrualSystemAddress)
-	assert.Equal(t, DefaultSecretKey, cfg.SecretKey)
+	assert.Equal(t, testSecretKey, cfg.SecretKey)
 }
 
 func TestParseFlags(t *testing.T) {
-	cfg, err := Parse([]string{"-a", ":9090", "-d", "postgres://u:p@h/db", "-r", "localhost:8081"})
+	t.Setenv("RUN_ADDRESS", "")
+	t.Setenv("DATABASE_URI", "")
+	t.Setenv("ACCRUAL_SYSTEM_ADDRESS", "")
+	t.Setenv("SECRET_KEY", "")
+
+	cfg, err := Parse([]string{"-a", ":9090", "-d", "postgres://u:p@h/db", "-r", "localhost:8081", "-s", testSecretKey})
 	require.NoError(t, err)
 	assert.Equal(t, ":9090", cfg.RunAddress)
 	assert.Equal(t, "postgres://u:p@h/db", cfg.DatabaseURI)
 	assert.Equal(t, "http://localhost:8081", cfg.AccrualSystemAddress)
+	assert.Equal(t, testSecretKey, cfg.SecretKey)
 }
 
 func TestParseEnvOverridesFlags(t *testing.T) {

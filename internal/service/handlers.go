@@ -30,14 +30,10 @@ type Server struct {
 }
 
 func NewServer(stg repository.Storage, cnf *config.ServerConfig) *Server {
-	secret := cnf.SecretKey
-	if secret == "" {
-		secret = config.DefaultSecretKey
-	}
 	return &Server{
 		storage: stg,
 		config:  cnf,
-		secret:  []byte(secret),
+		secret:  []byte(cnf.SecretKey),
 	}
 }
 

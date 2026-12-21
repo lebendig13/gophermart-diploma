@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"flag"
 	"log"
 	"os"
@@ -8,9 +9,6 @@ import (
 
 	"github.com/caarlos0/env/v11"
 )
-
-// ключ подписи JWT, если SECRET_KEY не задан
-const DefaultSecretKey = "gophermart-default-secret"
 
 type ServerConfig struct {
 	RunAddress           string `env:"RUN_ADDRESS"`
@@ -28,18 +26,22 @@ func GetServerConfig() ServerConfig {
 }
 
 func Parse(args []string) (ServerConfig, error) {
-	cfg := ServerConfig{SecretKey: DefaultSecretKey}
-
+	var cfg ServerConfig
 	fs := flag.NewFlagSet("gophermart", flag.ContinueOnError)
 	fs.StringVar(&cfg.RunAddress, "a", "localhost:8080", "address and port to run server")
 	fs.StringVar(&cfg.DatabaseURI, "d", "", "database connection string")
 	fs.StringVar(&cfg.AccrualSystemAddress, "r", "", "accrual system address")
+	fs.StringVar(&cfg.SecretKey, "s", "", "jwt secret key")
 	if err := fs.Parse(args); err != nil {
 		return ServerConfig{}, err
 	}
 
 	if err := env.Parse(&cfg); err != nil {
 		return ServerConfig{}, err
+	}
+
+	if cfg.SecretKey == "" {
+		return ServerConfig{}, errors.New("secret key is required")
 	}
 
 	cfg.AccrualSystemAddress = NormalizeURL(cfg.AccrualSystemAddress)
