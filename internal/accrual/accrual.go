@@ -43,17 +43,19 @@ type Poller struct {
 	shutdownTimeout time.Duration
 }
 
+// для запросов используется http.Client по умолчанию
 func NewPoller(baseURL string, stg repository.Storage) *Poller {
+	return NewPollerWithClient(baseURL, &http.Client{Timeout: 5 * time.Second}, stg)
+}
+
+// для запросов используется заданный http.Client, например, подставной http.RoundTripper в тестах
+func NewPollerWithClient(baseURL string, client *http.Client, stg repository.Storage) *Poller {
 	return &Poller{
 		baseURL:         baseURL,
-		client:          &http.Client{Timeout: 5 * time.Second},
+		client:          client,
 		storage:         stg,
 		shutdownTimeout: defaultShutdownTimeout,
 	}
-}
-
-func (p *Poller) setShutdownTimeout(d time.Duration) {
-	p.shutdownTimeout = d
 }
 
 // опрос системы расчёта раз в секунду до отмены ctx

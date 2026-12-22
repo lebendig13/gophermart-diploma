@@ -3,11 +3,14 @@ package accrual
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -114,6 +117,68 @@ func newAccrualServer(t *testing.T, calls *atomic.Int32) *httptest.Server {
 	return srv
 }
 
+type fakeRoundTripper struct {
+	mu sync.Mutex
+	// сколько первых запросов на заказ возвращают 429
+	rateLimited map[string]int
+	// сколько раз опрашивался каждый заказ
+	calls map[string]int
+}
+
+func newFakeRoundTripper() *fakeRoundTripper {
+	return &fakeRoundTripper{
+		rateLimited: make(map[string]int),
+		calls:       make(map[string]int),
+	}
+}
+
+// RoundTrip реализует http.RoundTripper без сети: ответ собирается в памяти
+func (f *fakeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	number := strings.TrimPrefix(req.URL.Path, "/api/orders/")
+
+	f.mu.Lock()
+	f.calls[number]++
+	call := f.calls[number]
+	limit := f.rateLimited[number]
+	f.mu.Unlock()
+
+	status := http.StatusOK
+	body := ""
+	var header http.Header
+
+	switch {
+	case number == "1":
+		body = `{"order":"1","status":"PROCESSED","accrual":729.98}`
+	case number == "2":
+		body = `{"order":"2","status":"INVALID"}`
+	case number == "5":
+		status = http.StatusNoContent
+	case number == "6" && call <= limit:
+		status = http.StatusTooManyRequests
+		header = http.Header{"Retry-After": []string{"7"}}
+	default:
+		status = http.StatusInternalServerError
+	}
+
+	if header == nil {
+		header = make(http.Header)
+	}
+	header.Set("Content-Type", "application/json")
+
+	return &http.Response{
+		StatusCode: status,
+		Header:     header,
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}, nil
+}
+
+func (f *fakeRoundTripper) callsFor(number string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[number]
+}
+
 func TestProcessOrder(t *testing.T) {
 	srv := newAccrualServer(t, nil)
 
@@ -167,25 +232,42 @@ func TestProcessOrderConnectionError(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// Проверка поведения при 429 с виртуальным временем: до истечения Retry-After запросов нет.
 func TestProcessPendingStopsOn429(t *testing.T) {
-	var calls atomic.Int32
-	srv := newAccrualServer(t, &calls)
-	stg := &mockStorage{pending: []repository.PendingOrder{
-		{ID: 1, Number: "1"},
-		{ID: 2, Number: "6"},
-		{ID: 3, Number: "2"},
-	}}
-	p := NewPoller(srv.URL, stg)
+	synctest.Test(t, func(t *testing.T) {
+		rt := newFakeRoundTripper()
+		rt.rateLimited["6"] = 1 // первый запрос к "6" вернёт 429, Retry-After: 7
+		p := NewPollerWithClient("http://accrual.local", &http.Client{Transport: rt}, &mockStorage{
+			pending: []repository.PendingOrder{
+				{ID: 1, Number: "1"},
+				{ID: 2, Number: "6"},
+				{ID: 3, Number: "2"},
+			},
+		})
 
-	// Контекст отменяется сразу после ответа 429, чтобы не ждать Retry-After
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	p.processPending(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			p.processPending(context.Background())
+		}()
 
-	assert.Equal(t, int32(2), calls.Load(), "после 429 заказ 2 запрашиваться не должен")
-	updates := stg.getUpdates()
-	require.Len(t, updates, 1)
-	assert.Equal(t, "1", updates[0].number)
+		// Заказ "1" обработан, "6" получил 429 (один запрос), "2" в эту секунду не опрашивался.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		assert.Equal(t, 1, rt.callsFor("1"), "первый заказ опрошен до 429")
+		assert.Equal(t, 1, rt.callsFor("6"), "заказ 6 получил 429 ровно один раз")
+		assert.Zero(t, rt.callsFor("2"), "до истечения Retry-After заказ 2 не запрашивается")
+
+		// После Retry-After проход завершается. Повторного запроса к "2" нет: проход по 429 прерывается (return), а не продолжается со следующего заказа.
+		time.Sleep(7 * time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("processPending did not finish")
+		}
+		assert.Zero(t, rt.callsFor("2"), "после 429 текущий проход прекращается, заказ 2 не опрашивается")
+	})
 }
 
 func TestProcessPendingNoStarvation(t *testing.T) {
@@ -286,24 +368,31 @@ func TestFinishPendingAfterCancel(t *testing.T) {
 }
 
 func TestRun(t *testing.T) {
-	srv := newAccrualServer(t, nil)
-	stg := &mockStorage{pending: []repository.PendingOrder{{ID: 1, Number: "1"}}}
-	p := NewPoller(srv.URL, stg)
+	synctest.Test(t, func(t *testing.T) {
+		rt := newFakeRoundTripper()
+		stg := &mockStorage{pending: []repository.PendingOrder{{ID: 1, Number: "1"}}}
+		p := NewPollerWithClient("http://accrual.local", &http.Client{Transport: rt}, stg)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		p.Run(ctx)
-		close(done)
-	}()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			p.Run(ctx)
+			close(done)
+		}()
 
-	require.Eventually(t, func() bool { return len(stg.getUpdates()) > 0 }, 3*time.Second, 50*time.Millisecond)
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("Run did not stop after context cancel")
-	}
+		// За проход опрашивается вся очередь, поэтому первый тик (1с) уже приводит к обработке заказа — без реального ожидания
+		time.Sleep(pollInterval)
+		synctest.Wait()
+		require.NotEmpty(t, stg.getUpdates())
+
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("Run did not stop after context cancel")
+		}
+	})
 }
 
 func TestParseRetryAfter(t *testing.T) {
